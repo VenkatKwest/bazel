@@ -1,0 +1,184 @@
+// Copyright 2014 The Bazel Authors. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+package com.google.devtools.build.lib.runtime;
+
+import com.google.common.base.Joiner;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.eventbus.AllowConcurrentEvents;
+import com.google.common.eventbus.EventBus;
+import com.google.common.eventbus.Subscribe;
+import com.google.common.flogger.GoogleLogger;
+import com.google.devtools.build.lib.actions.ActionCompletionEvent;
+import com.google.devtools.build.lib.actions.ActionKeyContext;
+import com.google.devtools.build.lib.actions.ActionResultReceivedEvent;
+import com.google.devtools.build.lib.actions.cache.PostableActionCacheStats;
+import com.google.devtools.build.lib.buildtool.BuildRequest;
+import com.google.devtools.build.lib.buildtool.BuildResult;
+import com.google.devtools.build.lib.buildtool.buildevent.CriticalPathEvent;
+import com.google.devtools.build.lib.events.Event;
+import com.google.devtools.build.lib.events.Reporter;
+import com.google.devtools.build.lib.exec.ExecutionOptions;
+import com.google.devtools.build.lib.exec.ExecutorBuilder;
+import com.google.devtools.build.lib.metrics.criticalpath.AggregatedCriticalPath;
+import com.google.devtools.build.lib.metrics.criticalpath.CriticalPathComponent;
+import com.google.devtools.build.lib.metrics.criticalpath.CriticalPathComputer;
+import com.google.devtools.build.lib.profiler.Profiler;
+import com.google.devtools.build.lib.profiler.ProfilerTask;
+import com.google.devtools.build.lib.profiler.SilentCloseable;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import javax.annotation.Nullable;
+
+/** Blaze module for the build summary message that reports various stats to the user. */
+public class BuildSummaryStatsModule extends BlazeModule {
+
+  private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
+
+  private ActionKeyContext actionKeyContext;
+  private CriticalPathComputer criticalPathComputer;
+  private EventBus eventBus;
+  private Reporter reporter;
+  private boolean enabled;
+
+  private SpawnStats spawnStats;
+  @Nullable private InstrumentationOutput profile;
+
+  @Override
+  public void beforeCommand(CommandEnvironment env) {
+    this.reporter = env.getReporter();
+    this.eventBus = env.getEventBus();
+    this.actionKeyContext = env.getSkyframeExecutor().getActionKeyContext();
+    this.spawnStats = new SpawnStats();
+    this.profile = env.getProfile();
+    eventBus.register(this);
+  }
+
+  @Override
+  public void afterCommand() {
+    this.criticalPathComputer = null;
+    this.eventBus = null;
+    this.reporter = null;
+    this.spawnStats = null;
+    this.profile = null;
+  }
+
+  @Override
+  public void executorInit(CommandEnvironment env, BuildRequest request, ExecutorBuilder builder) {
+    enabled = env.getOptions().getOptions(ExecutionOptions.class).getEnableCriticalPathProfiling();
+    if (enabled) {
+      criticalPathComputer =
+          new CriticalPathComputer(actionKeyContext, env.getSkyframeExecutor().getWalkableGraph());
+      eventBus.register(criticalPathComputer);
+    }
+  }
+
+  @Subscribe
+  @AllowConcurrentEvents
+  public void actionResultReceived(ActionResultReceivedEvent event) {
+    spawnStats.countActionResult(event.getActionResult());
+  }
+
+  @Subscribe
+  @AllowConcurrentEvents
+  public void actionCompletion(ActionCompletionEvent event) {
+    spawnStats.incrementActionCount();
+  }
+
+  @Subscribe
+  public void actionCacheStats(PostableActionCacheStats event) {
+    spawnStats.recordActionCacheStats(event.asProto());
+  }
+
+  @Override
+  public void buildComplete(BuildResult result) {
+    try {
+      // We might want to make this conditional on a flag; it can sometimes be a bit of a nuisance.
+      List<String> items = new ArrayList<>();
+      items.add(String.format("Elapsed time: %.3fs", result.getElapsedSeconds()));
+      result
+          .getBuildToolLogCollection()
+          .addDirectValue(
+              "elapsed time",
+              String.format("%f", result.getElapsedSeconds()).getBytes(StandardCharsets.UTF_8));
+
+      AggregatedCriticalPath criticalPath = AggregatedCriticalPath.EMPTY;
+      if (criticalPathComputer != null) {
+        try (SilentCloseable c =
+            Profiler.instance().profile(ProfilerTask.CRITICAL_PATH, "Critical path")) {
+          criticalPath = criticalPathComputer.aggregate();
+          reporter.post(new CriticalPathEvent(criticalPath));
+          items.add(criticalPath.toStringSummaryNoRemote());
+          result
+              .getBuildToolLogCollection()
+              .addDirectValue(
+                  "critical path", criticalPath.toString().getBytes(StandardCharsets.UTF_8));
+          logger.atInfo().log("%s", criticalPath);
+          logger.atInfo().log(
+              "Slowest actions:\n  %s",
+              Joiner.on("\n  ").join(criticalPathComputer.getSlowestComponents()));
+          // We reverse the critical path because the profiler expect events ordered by the time
+          // when the actions were executed while critical path computation is stored in the reverse
+          // way.
+          for (CriticalPathComponent stat : criticalPath.components().reverse()) {
+            Profiler.instance()
+                .logActionTaskDuration(
+                    stat.getStartTimeNanos(),
+                    stat.getElapsedTime(),
+                    ProfilerTask.CRITICAL_PATH_COMPONENT,
+                    stat.prettyPrintAction(),
+                    stat.getMnemonic(),
+                    stat.getPrimaryOutputExecPathString(),
+                    stat.getOwnerLabelAsString(),
+                    stat.getOwnerConfigurationAsString());
+          }
+        }
+      }
+      if (profile != null) {
+        // The profiler has to be stopped before `BuildEventServiceModule#afterCommand` is called,
+        // especially when it is a bep artifact. An unstopped bep artifact could lead to a deadlock
+        // in `BuildEventServiceModule#afterCommand`.
+        //
+        // We choose to stop profiler here instead of in `BuildSummaryStatsModule#afterCommand` so
+        // that no ordering between GoogleBuildSummaryStatsModule and BuildEventServiceModule's
+        // `afterCommand`s needs to be assumed. See b/253394502.
+        //
+        // Stopping the profiler here leads to missing the afterCommand profiles of the other
+        // modules in the profile, which is a compromise we are willing to make.
+        try {
+          Profiler.instance().stop();
+          profile.publish(result.getBuildToolLogCollection());
+        } catch (IOException e) {
+          reporter.handle(Event.error("Error while writing profile file: " + e.getMessage()));
+        }
+      }
+
+      ImmutableMap<String, Integer> spawnSummary = spawnStats.getSummary();
+      String spawnSummaryString = SpawnStats.convertSummaryToString(spawnSummary);
+      reporter.handle(Event.info(Joiner.on(", ").join(items)));
+      reporter.handle(Event.info(spawnSummaryString));
+
+      result
+          .getBuildToolLogCollection()
+          .addDirectValue("process stats", spawnSummaryString.getBytes(StandardCharsets.UTF_8));
+    } finally {
+      profile = null;
+      if (criticalPathComputer != null) {
+        eventBus.unregister(criticalPathComputer);
+        criticalPathComputer = null;
+      }
+    }
+  }
+}

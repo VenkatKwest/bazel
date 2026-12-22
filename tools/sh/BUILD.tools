@@ -1,0 +1,5 @@
+alias(
+    name = "toolchain_type",
+    actual = "@rules_shell//shell:toolchain_type",
+    visibility = ["//visibility:public"],
+)
